@@ -1,100 +1,152 @@
+
 import express from "express";
-import crypto from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
 
 const PORT = Number(process.env.PORT || 3000);
-const PUBLIC_TOKEN = process.env.BRIDGE_TOKEN;
-const RODESIGNER_URL = process.env.RODESIGNER_URL || "https://rodesigner.com/api/mcp";
+const BRIDGE_TOKEN = process.env.BRIDGE_TOKEN;
+const RODESIGNER_URL =
+  process.env.RODESIGNER_URL || "https://rodesigner.com/api/mcp";
 const RUSTUDIO_URL = process.env.RUSTUDIO_URL || "";
 
-if (!PUBLIC_TOKEN) {
+if (!BRIDGE_TOKEN) {
   console.error("Missing BRIDGE_TOKEN environment variable.");
   process.exit(1);
 }
+
+if (!RODESIGNER_URL.startsWith("https://")) {
+  console.error("RODESIGNER_URL must be an HTTPS MCP URL.");
+  process.exit(1);
+}
+
 if (!RUSTUDIO_URL.startsWith("https://")) {
   console.error("RUSTUDIO_URL must be the full HTTPS MCP URL from RuStudio.");
   process.exit(1);
 }
 
-const upstreams = [
+const upstreamDefinitions = [
   { prefix: "rodesigner", url: RODESIGNER_URL },
-  { prefix: "rustudio", url: RUSTUDIO_URL }
+  { prefix: "rustudio", url: RUSTUDIO_URL },
 ];
 
-function authorized(req) {
-  const header = req.headers.authorization || "";
-  return header === `Bearer ${PUBLIC_TOKEN}` ||
-    req.headers["x-bridge-token"] === PUBLIC_TOKEN;
+function isAuthorized(req) {
+  const authorization = req.get("authorization") || "";
+  const bearer = authorization.startsWith("Bearer ")
+    ? authorization.slice("Bearer ".length)
+    : "";
+  const alternate = req.get("x-bridge-token") || "";
+
+  return bearer === BRIDGE_TOKEN || alternate === BRIDGE_TOKEN;
 }
 
-async function connectUpstream(entry) {
+const upstreamClients = [];
+const toolMap = new Map();
+
+async function connectUpstream(definition) {
   const client = new Client(
-    { name: `bridge-${entry.prefix}`, version: "1.0.0" },
-    { capabilities: {} }
+    { name: `bridge-${definition.prefix}`, version: "1.0.1" },
+    { capabilities: {} },
   );
-  const transport = new StreamableHTTPClientTransport(new URL(entry.url));
-  await client.connect(transport);
-  return { ...entry, client };
-}
 
-let clients = [];
-let toolMap = new Map();
+  const transport = new StreamableHTTPClientTransport(
+    new URL(definition.url),
+  );
+
+  await client.connect(transport);
+
+  return { ...definition, client };
+}
 
 async function refreshUpstreams() {
-  const connected = [];
   const failures = [];
-  for (const entry of upstreams) {
+
+  for (const definition of upstreamDefinitions) {
     try {
-      const item = await connectUpstream(entry);
-      connected.push(item);
-      const result = await item.client.listTools();
+      const connected = await connectUpstream(definition);
+      upstreamClients.push(connected);
+
+      const result = await connected.client.listTools();
+
       for (const tool of result.tools || []) {
-        const safeName = `${entry.prefix}__${tool.name}`;
-        toolMap.set(safeName, { client: item.client, originalName: tool.name });
+        const exposedName = `${definition.prefix}__${tool.name}`;
+
+        toolMap.set(exposedName, {
+          client: connected.client,
+          originalName: tool.name,
+          definitionPrefix: definition.prefix,
+        });
       }
+
+      console.log(
+        `${definition.prefix}: connected; ${result.tools?.length || 0} tools found.`,
+      );
     } catch (error) {
-      failures.push(`${entry.prefix}: ${error.message}`);
+      const message =
+        error instanceof Error ? error.message : String(error);
+
+      failures.push(`${definition.prefix}: ${message}`);
+      console.error(`Could not connect to ${definition.prefix}:`, message);
     }
   }
-  clients = connected;
+
   if (toolMap.size === 0) {
-    throw new Error(`No upstream MCP tools available. ${failures.join(" | ")}`);
+    throw new Error(
+      `No upstream MCP tools are available. ${failures.join(" | ")}`,
+    );
   }
-  if (failures.length) console.warn("Some upstreams did not connect:", failures.join(" | "));
+
+  if (failures.length) {
+    console.warn(
+      "Bridge started with unavailable upstreams:",
+      failures.join(" | "),
+    );
+  }
 }
 
-function makeServer() {
+function makeMcpServer() {
   const server = new Server(
-    { name: "roblox-mcp-bridge", version: "1.0.0" },
-    { capabilities: { tools: {} } }
+    { name: "roblox-mcp-bridge", version: "1.0.1" },
+    { capabilities: { tools: {} } },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     const tools = [];
-    for (const [name, info] of toolMap.entries()) {
-      const upstream = clients.find(c => c.client === info.client);
-      const listed = await info.client.listTools();
-      const original = listed.tools.find(t => t.name === info.originalName);
-      if (original) tools.push({ ...original, name });
+
+    for (const [exposedName, info] of toolMap.entries()) {
+      const result = await info.client.listTools();
+
+      const original = (result.tools || []).find(
+        (tool) => tool.name === info.originalName,
+      );
+
+      if (original) {
+        tools.push({ ...original, name: exposedName });
+      }
     }
+
     return { tools };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async request => {
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const info = toolMap.get(request.params.name);
+
     if (!info) {
-      throw new Error(`Unknown tool: ${request.params.name}`);
+      throw new Error(`Unknown MCP tool: ${request.params.name}`);
     }
-    return await info.client.callTool({
+
+    return info.client.callTool({
       name: info.originalName,
-      arguments: request.params.arguments || {}
+      arguments: request.params.arguments || {},
     });
   });
 
@@ -107,46 +159,78 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "roblox-mcp-bridge",
-    upstreams: upstreams.map(u => u.prefix),
-    availableTools: toolMap.size
+    connectedUpstreams: upstreamClients.map((item) => item.prefix),
+    availableTools: toolMap.size,
+    activeSessions: sessions.size,
   });
 });
 
 app.all("/mcp", async (req, res) => {
-  if (!authorized(req)) {
-    return res.status(401).json({ error: "Unauthorized. Add the bridge token as a Bearer token." });
+  if (!isAuthorized(req)) {
+    return res.status(401).json({
+      error: "Unauthorized. Send BRIDGE_TOKEN as a Bearer token.",
+    });
   }
 
   try {
+    const sessionId = req.get("mcp-session-id");
+
     if (req.method === "POST" && req.body?.method === "initialize") {
+      const server = makeMcpServer();
+
       const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => crypto.randomUUID(),
-        onsessioninitialized: sessionId => {
-          const server = makeServer();
-          sessions.set(sessionId, { server, transport });
-        }
+        sessionIdGenerator: () => randomUUID(),
+
+        onsessioninitialized: (newSessionId) => {
+          sessions.set(newSessionId, { server, transport });
+        },
       });
-      const server = makeServer();
+
+      transport.onclose = () => {
+        const closedSessionId = transport.sessionId;
+
+        if (closedSessionId) {
+          sessions.delete(closedSessionId);
+        }
+      };
+
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
       return;
     }
 
-    const sessionId = req.headers["mcp-session-id"];
-    const session = sessions.get(sessionId);
-    if (!session) {
-      return res.status(404).json({ error: "Unknown MCP session. Reconnect the client." });
+    if (!sessionId) {
+      return res.status(400).json({
+        error: "Missing MCP-Session-Id header. Initialize a new MCP session first.",
+      });
     }
+
+    const session = sessions.get(sessionId);
+
+    if (!session) {
+      return res.status(404).json({
+        error: "Unknown or expired MCP session. Reconnect the client.",
+      });
+    }
+
     await session.transport.handleRequest(req, res, req.body);
   } catch (error) {
-    console.error("MCP request failed:", error);
-    if (!res.headersSent) res.status(500).json({ error: "MCP bridge request failed." });
+    const message =
+      error instanceof Error ? error.message : String(error);
+
+    console.error("MCP request failed:", message);
+
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: "MCP bridge request failed.",
+      });
+    }
   }
 });
 
 await refreshUpstreams();
 
-app.listen(PORT, () => {
+app.listen(PORT, "0.0.0.0", () => {
   console.log(`Roblox MCP Bridge listening on port ${PORT}`);
   console.log(`Available tools: ${toolMap.size}`);
 });
