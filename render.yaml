@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: roblox-mcp-bridge
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: BRIDGE_TOKEN
+        generateValue: true
+      - key: RODESIGNER_URL
+        value: https://rodesigner.com/api/mcp
+      - key: RUSTUDIO_URL
+        sync: false
